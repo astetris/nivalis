@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nivalis_primary">#0284C7</color>
+    <color name="nivalis_primary_dark">#0369A1</color>
+    <color name="nivalis_accent">#38BDF8</color>
+    <color name="nivalis_bg">#0F172A</color>
+    <color name="nivalis_surface">#1E293B</color>
+    <color name="nivalis_text">#F8FAFC</color>
+    <color name="nivalis_subtext">#94A3B8</color>
+</resources>

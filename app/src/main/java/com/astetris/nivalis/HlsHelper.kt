@@ -1,0 +1,98 @@
+package com.astetris.nivalis
+
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.URI
+
+class EncryptedStreamException(message: String) : Exception(message)
+
+object HlsHelper {
+
+    fun resolveSegmentUrls(
+        playlistUrl: String,
+        headers: Map<String, String>,
+        cookie: String?,
+        client: OkHttpClient,
+        depth: Int = 0
+    ): List<String> {
+        if (depth > 2) throw IllegalStateException("HLSプレイリストの階層が深すぎます")
+
+        val body = fetchText(playlistUrl, headers, cookie, client)
+        val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+
+        // DRM / 暗号化ストリームは非対応として除外
+        val hasEncryption = lines.any { line ->
+            line.startsWith("#EXT-X-KEY") && !line.contains("METHOD=NONE", ignoreCase = true)
+        }
+        if (hasEncryption) {
+            throw EncryptedStreamException("暗号化・DRM保護されたHLSストリームには対応していません")
+        }
+
+        // マスタープレイリストの場合は最高帯域のバリアントを選択
+        if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) {
+            var bestBandwidth = -1L
+            var bestVariantUrl: String? = null
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i]
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    val bwRegex = Regex("BANDWIDTH=(\\d+)")
+                    val bw = bwRegex.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    var j = i + 1
+                    while (j < lines.size && lines[j].startsWith("#")) j++
+                    if (j < lines.size && bw >= bestBandwidth) {
+                        bestBandwidth = bw
+                        bestVariantUrl = resolveRelativeUrl(playlistUrl, lines[j])
+                    }
+                    i = j
+                }
+                i++
+            }
+            val nextUrl = bestVariantUrl ?: throw IllegalStateException("有効なHLSバリアントが見つかりません")
+            return resolveSegmentUrls(nextUrl, headers, cookie, client, depth + 1)
+        }
+
+        // メディアプレイリストからセグメントURLを抽出
+        val segments = mutableListOf<String>()
+        for (line in lines) {
+            if (!line.startsWith("#")) {
+                segments.add(resolveRelativeUrl(playlistUrl, line))
+            }
+        }
+        if (segments.isEmpty()) {
+            throw IllegalStateException("HLSセグメントが見つかりませんでした")
+        }
+        return segments
+    }
+
+    private fun fetchText(
+        url: String,
+        headers: Map<String, String>,
+        cookie: String?,
+        client: OkHttpClient
+    ): String {
+        val reqBuilder = Request.Builder().url(url)
+        headers.forEach { (k, v) ->
+            if (!k.equals("Range", ignoreCase = true)) {
+                reqBuilder.header(k, v)
+            }
+        }
+        if (!cookie.isNullOrBlank()) {
+            reqBuilder.header("Cookie", cookie)
+        }
+        client.newCall(reqBuilder.build()).execute().use { res ->
+            if (!res.isSuccessful) {
+                throw IllegalStateException("HLS取得エラー: HTTP ${res.code}")
+            }
+            return res.body?.string() ?: ""
+        }
+    }
+
+    private fun resolveRelativeUrl(baseUrl: String, relative: String): String {
+        return try {
+            URI(baseUrl).resolve(relative).toString()
+        } catch (_: Exception) {
+            relative
+        }
+    }
+}

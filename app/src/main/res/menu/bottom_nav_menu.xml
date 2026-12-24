@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_browser"
+        android:icon="@drawable/ic_web"
+        android:title="ブラウザ" />
+    <item
+        android:id="@+id/nav_queue"
+        android:icon="@drawable/ic_download"
+        android:title="キュー" />
+    <item
+        android:id="@+id/nav_files"
+        android:icon="@drawable/ic_folder"
+        android:title="ファイル" />
+</menu>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Nivalis" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/nivalis_accent</item>
+        <item name="colorOnPrimary">@color/nivalis_bg</item>
+        <item name="android:statusBarColor">@color/nivalis_bg</item>
+        <item name="android:navigationBarColor">@color/nivalis_surface</item>
+        <item name="android:windowBackground">@color/nivalis_bg</item>
+    </style>
+</resources>
