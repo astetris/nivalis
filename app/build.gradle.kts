@@ -4,15 +4,23 @@ plugins {
 }
 
 android {
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
     namespace = "com.astetris.nivalis"
     compileSdk = 34
 
     defaultConfig {
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
         applicationId = "com.astetris.nivalis"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
     }
 
     buildTypes {
@@ -36,8 +44,10 @@ android {
 }
 
 dependencies {
-    implementation("de.sciss:jump3r:1.0.5")
-    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:aria2c:0.18.1")
+implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")

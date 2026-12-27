@@ -42,11 +42,11 @@ import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
@@ -75,8 +75,6 @@ class MainActivity : AppCompatActivity() {
     private var currentPageTitle: String = "nivalis_media"
     @Volatile
     private var currentUserAgent: String = ""
-
-    private val probedUrls = ConcurrentHashMap.newKeySet<String>()
 
     private val bridgeScriptText: String by lazy {
         try {
@@ -107,9 +105,20 @@ class MainActivity : AppCompatActivity() {
         setupBottomNav()
         setupBackNavigation()
         observeStates()
+        initYtdlpInBackground()
 
         if (!handleSharedIntent(intent)) {
             webView.loadUrl("https://www.google.com")
+        }
+    }
+
+    private fun initYtdlpInBackground() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                YtdlpEngine.ensureInitialized(applicationContext)
+                YtdlpEngine.updateIfNeeded(applicationContext, force = false)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -175,9 +184,11 @@ class MainActivity : AppCompatActivity() {
                 false
             }
         }
+
+        fabDownload.text = "保存"
+        fabDownload.alpha = 1.0f
         fabDownload.setOnClickListener {
-            injectMediaScannerJs()
-            showDetectedMediaSheet()
+            showDownloadActionMenu()
         }
         fabDownload.setOnLongClickListener {
             showDirectUrlInputDialog()
@@ -258,7 +269,6 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 if (!url.isNullOrBlank()) etUrl.setText(url)
-                probedUrls.clear()
                 DownloadStateHolder.clearDetectedMedia()
             }
 
@@ -285,14 +295,13 @@ class MainActivity : AppCompatActivity() {
                     return super.shouldInterceptRequest(view, request)
                 }
 
-                val headers = req.requestHeaders.toMutableMap()
-                if (!headers.containsKey("User-Agent") && currentUserAgent.isNotBlank()) {
-                    headers["User-Agent"] = currentUserAgent
-                }
-                val cookie = CookieManager.getInstance().getCookie(url)
-
                 val mediaType = MediaUrlResolver.detectMediaType(url)
                 if (mediaType != null) {
+                    val headers = req.requestHeaders.toMutableMap()
+                    if (!headers.containsKey("User-Agent") && currentUserAgent.isNotBlank()) {
+                        headers["User-Agent"] = currentUserAgent
+                    }
+                    val cookie = CookieManager.getInstance().getCookie(url)
                     DownloadStateHolder.addDetectedMedia(
                         DetectedMedia(
                             url = url,
@@ -302,30 +311,6 @@ class MainActivity : AppCompatActivity() {
                             cookie = cookie
                         )
                     )
-                } else if (MediaUrlResolver.shouldProbeForMedia(url, headers) && probedUrls.size < 40 && probedUrls.add(url)) {
-                    // 拡張子なし動画ストリーム等をバックグラウンドでContent-Type判定
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        val resolved = MediaUrlResolver.resolveWithRetry(
-                            startUrl = url,
-                            headers = headers,
-                            cookie = cookie,
-                            maxRedirects = 3,
-                            maxRetries = 0
-                        ) ?: return@launch
-                        val detected = MediaUrlResolver.detectMediaType(resolved.finalUrl, resolved.contentType)
-                        if (detected != null) {
-                            DownloadStateHolder.addDetectedMedia(
-                                DetectedMedia(
-                                    url = resolved.finalUrl,
-                                    type = detected,
-                                    titleHint = currentPageTitle,
-                                    headers = headers,
-                                    cookie = cookie,
-                                    mimeType = resolved.contentType
-                                )
-                            )
-                        }
-                    }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
@@ -477,18 +462,70 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    private fun showDownloadActionMenu() {
+        val pageUrl = webView.url ?: etUrl.text.toString().trim()
+        val detectedCount = DownloadStateHolder.detectedMedia.value.size
+        val options = mutableListOf(
+            "このページを MP4動画 で保存",
+            "このページを MP3音声 で保存",
+            "このページを M4A音声 で保存",
+            "URLを直接入力して保存",
+            "エンジン(yt-dlp)を最新に更新"
+        )
+        if (detectedCount > 0) {
+            options.add("直接検知したメディア一覧を見る (${detectedCount}件)")
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(currentPageTitle.ifBlank { "ダウンロード形式を選択" })
+            .setItems(options.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> startPageYtdlpDownload(pageUrl, OutputFormat.ORIGINAL)
+                    1 -> startPageYtdlpDownload(pageUrl, OutputFormat.MP3_AUDIO)
+                    2 -> startPageYtdlpDownload(pageUrl, OutputFormat.M4A_AUDIO)
+                    3 -> showDirectUrlInputDialog()
+                    4 -> runManualEngineUpdate()
+                    5 -> showDetectedMediaSheet()
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun startPageYtdlpDownload(url: String, format: OutputFormat) {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            Toast.makeText(this, "保存できるページを開いてください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val media = DetectedMedia(
+            url = cleanUrl,
+            type = MediaType.PAGE_YTDLP,
+            titleHint = currentPageTitle.ifBlank { "nivalis_media" },
+            headers = emptyMap(),
+            cookie = CookieManager.getInstance().getCookie(cleanUrl)
+        )
+        showConfirmDownloadDialog(media, format)
+    }
+
+    private fun runManualEngineUpdate() {
+        Toast.makeText(this, "yt-dlp を更新確認中...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val resultMsg = try {
+                YtdlpEngine.updateIfNeeded(applicationContext, force = true)
+            } catch (e: Exception) {
+                "更新失敗: ${e.message ?: "ネットワークを確認してください"}"
+            }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@MainActivity, resultMsg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun showDetectedMediaSheet() {
         val items = DownloadStateHolder.detectedMedia.value
         if (items.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("メディア未検知")
-                .setMessage("ページ内で動画を再生するか、動画URLを直接入力してダウンロードできます。（検知ボタン長押しでも直接入力できます）")
-                .setPositiveButton("URLを直接入力") { _, _ -> showDirectUrlInputDialog() }
-                .setNegativeButton("再スキャン") { _, _ ->
-                    injectMediaScannerJs()
-                    Toast.makeText(this, "ページを再スキャンしました", Toast.LENGTH_SHORT).show()
-                }
-                .show()
+            Toast.makeText(this, "直接検知されたメディアはありません", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -510,7 +547,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAudioFormatChoiceDialog(media: DetectedMedia) {
-        val options = arrayOf("MP3 で保存 (192kbps)", "M4A で保存 (無劣化・高速)")
+        val options = arrayOf("MP3 で保存 (高音質)", "M4A で保存 (高音質)")
         AlertDialog.Builder(this)
             .setTitle("音声の保存形式を選択")
             .setItems(options) { _, which ->
@@ -523,41 +560,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun showDirectUrlInputDialog() {
         val input = EditText(this).apply {
-            hint = "https://... (.mp4 / .m3u8 / .mp3 など)"
+            hint = "https://..."
         }
         AlertDialog.Builder(this)
-            .setTitle("動画・音声URLを直接ダウンロード")
+            .setTitle("URLを直接入力して保存")
             .setView(input)
-            .setPositiveButton("MP3で保存") { _, _ ->
-                startDirectUrlDownload(input.text.toString(), OutputFormat.MP3_AUDIO)
+            .setPositiveButton("MP3音声") { _, _ ->
+                startPageYtdlpDownload(input.text.toString(), OutputFormat.MP3_AUDIO)
             }
-            .setNeutralButton("元の形式で保存") { _, _ ->
-                startDirectUrlDownload(input.text.toString(), OutputFormat.ORIGINAL)
+            .setNeutralButton("MP4動画") { _, _ ->
+                startPageYtdlpDownload(input.text.toString(), OutputFormat.ORIGINAL)
             }
-            .setNegativeButton("M4Aで保存") { _, _ ->
-                startDirectUrlDownload(input.text.toString(), OutputFormat.M4A_AUDIO)
+            .setNegativeButton("M4A音声") { _, _ ->
+                startPageYtdlpDownload(input.text.toString(), OutputFormat.M4A_AUDIO)
             }
             .show()
-    }
-
-    private fun startDirectUrlDownload(rawUrl: String, format: OutputFormat) {
-        val url = rawUrl.trim()
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            Toast.makeText(this, "http:// または https:// から始まるURLを入力してください", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val mediaType = MediaUrlResolver.detectMediaType(url) ?: MediaType.MP4
-        val cookie = CookieManager.getInstance().getCookie(url)
-        val headers = mutableMapOf<String, String>()
-        if (currentUserAgent.isNotBlank()) headers["User-Agent"] = currentUserAgent
-        val media = DetectedMedia(
-            url = url,
-            type = mediaType,
-            titleHint = currentPageTitle.ifBlank { "nivalis_direct" },
-            headers = headers,
-            cookie = cookie
-        )
-        showConfirmDownloadDialog(media, format)
     }
 
     private fun showConfirmDownloadDialog(media: DetectedMedia, format: OutputFormat) {
@@ -569,7 +586,7 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("${format.label} として保存")
-            .setMessage("保存先: $folderLabel\n※完了後、端末の Music/Nivalis または Movies/Nivalis にも自動保存されます")
+            .setMessage("アプリ内保存先: $folderLabel\n※完了後、端末の Music/Nivalis または Movies/Nivalis にも自動保存されます")
             .setView(editText)
             .setPositiveButton("ダウンロード開始") { _, _ ->
                 val name = editText.text.toString().ifBlank { "nivalis_media" }
@@ -770,8 +787,8 @@ class MainActivity : AppCompatActivity() {
     private fun observeStates() {
         lifecycleScope.launch {
             DownloadStateHolder.detectedMedia.collect { list ->
-                fabDownload.text = "検知: ${list.size}"
-                fabDownload.alpha = if (list.isEmpty()) 0.55f else 1.0f
+                fabDownload.text = if (list.isEmpty()) "このページを保存" else "保存 (検知:${list.size})"
+                fabDownload.alpha = 1.0f
             }
         }
         lifecycleScope.launch {

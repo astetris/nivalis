@@ -8,15 +8,16 @@ import java.io.File
 import java.util.UUID
 
 enum class MediaType(val label: String) {
+    PAGE_YTDLP("ページ自動解析 (yt-dlp)"),
     MP4("動画 (MP4/WebM)"),
     HLS_M3U8("HLSストリーム (.m3u8)"),
     AUDIO("音声ファイル")
 }
 
 enum class OutputFormat(val label: String) {
-    ORIGINAL("元の形式"),
-    M4A_AUDIO("M4A音声抽出"),
-    MP3_AUDIO("MP3音声変換")
+    ORIGINAL("MP4動画"),
+    M4A_AUDIO("M4A音声"),
+    MP3_AUDIO("MP3音声")
 }
 
 enum class DownloadStatus {
