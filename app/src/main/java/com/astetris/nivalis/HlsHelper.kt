@@ -6,19 +6,29 @@ import java.net.URI
 
 class EncryptedStreamException(message: String) : Exception(message)
 
+data class HlsPlaylistResult(
+    val initSegmentUrl: String?,
+    val segmentUrls: List<String>,
+    val isFmp4: Boolean
+)
+
 object HlsHelper {
 
-    fun resolveSegmentUrls(
+    fun resolvePlaylist(
         playlistUrl: String,
         headers: Map<String, String>,
         cookie: String?,
         client: OkHttpClient,
         depth: Int = 0
-    ): List<String> {
-        if (depth > 2) throw IllegalStateException("HLSプレイリストの階層が深すぎます")
+    ): HlsPlaylistResult {
+        if (depth > 3) throw IllegalStateException("HLSプレイリストの階層が深すぎます")
 
         val body = fetchTextWithRetry(playlistUrl, headers, cookie, client)
         val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+
+        if (!lines.any { it.startsWith("#EXTM3U") }) {
+            throw IllegalStateException("有効なHLSプレイリスト(.m3u8)ではありません")
+        }
 
         // DRM / 暗号化ストリームは非対応として除外
         val hasEncryption = lines.any { line ->
@@ -49,10 +59,22 @@ object HlsHelper {
                 i++
             }
             val nextUrl = bestVariantUrl ?: throw IllegalStateException("有効なHLSバリアントが見つかりません")
-            return resolveSegmentUrls(nextUrl, headers, cookie, client, depth + 1)
+            return resolvePlaylist(nextUrl, headers, cookie, client, depth + 1)
         }
 
-        // メディアプレイリストからセグメントURLを抽出
+        // fMP4用の初期化セグメント(#EXT-X-MAP:URI="...")を取得
+        var initSegmentUrl: String? = null
+        val mapUriRegex = Regex("""URI="([^"]+)"""")
+        for (line in lines) {
+            if (line.startsWith("#EXT-X-MAP")) {
+                val uri = mapUriRegex.find(line)?.groupValues?.getOrNull(1)
+                if (!uri.isNullOrBlank()) {
+                    initSegmentUrl = resolveRelativeUrl(playlistUrl, uri)
+                    break
+                }
+            }
+        }
+
         val segments = mutableListOf<String>()
         for (line in lines) {
             if (!line.startsWith("#")) {
@@ -62,7 +84,15 @@ object HlsHelper {
         if (segments.isEmpty()) {
             throw IllegalStateException("HLSセグメントが見つかりませんでした")
         }
-        return segments
+
+        val firstClean = segments.first().substringBefore("?").lowercase()
+        val isFmp4 = initSegmentUrl != null || firstClean.endsWith(".m4s") || firstClean.endsWith(".mp4")
+
+        return HlsPlaylistResult(
+            initSegmentUrl = initSegmentUrl,
+            segmentUrls = segments,
+            isFmp4 = isFmp4
+        )
     }
 
     private fun fetchTextWithRetry(

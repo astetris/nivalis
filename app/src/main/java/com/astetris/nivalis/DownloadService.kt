@@ -100,7 +100,7 @@ class DownloadService : Service() {
 
     private fun launchDownload(task: DownloadTask) {
         val job = serviceScope.launch {
-            var tempFile: File? = null
+            val tempFiles = mutableListOf<File>()
             try {
                 DownloadStateHolder.updateTask(task.id) {
                     it.copy(status = DownloadStatus.DOWNLOADING, progress = 0, message = "URL解析・接続中...")
@@ -123,51 +123,89 @@ class DownloadService : Service() {
                 )
 
                 val safeBaseName = FileManagerHelper.sanitizeFileName(resolvedTask.fileName)
-                val sourceExt = MediaUrlResolver.inferExtension(effectiveUrl, effectiveMime, effectiveType)
-                val needExtractM4a = resolvedTask.outputFormat == OutputFormat.M4A_AUDIO && sourceExt != "m4a"
-                val needConvertMp3 = resolvedTask.outputFormat == OutputFormat.MP3_AUDIO && sourceExt != "mp3"
+                val initialExt = MediaUrlResolver.inferExtension(effectiveUrl, effectiveMime, effectiveType)
 
-                val downloadDest = if (needExtractM4a || needConvertMp3) {
-                    File(cacheDir, "tmp_${resolvedTask.id}.$sourceExt").also { tempFile = it }
-                } else {
-                    FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, sourceExt)
-                }
+                // まずキャッシュに安全に取得してフォーマットを検証
+                val rawFile = File(cacheDir, "raw_${resolvedTask.id}.$initialExt").also { tempFiles.add(it) }
+                var isHlsFmp4 = false
 
                 if (resolvedTask.media.type == MediaType.HLS_M3U8) {
-                    downloadHls(resolvedTask, downloadDest)
+                    isHlsFmp4 = downloadHls(resolvedTask, rawFile)
                 } else {
-                    downloadDirectWithRetry(resolvedTask, downloadDest)
+                    downloadDirectWithRetry(resolvedTask, rawFile)
+                }
+
+                // HTMLエラー応答や極小の破損ファイルでないかチェック
+                val headerErr = MediaUrlResolver.validateDownloadedHeader(rawFile)
+                if (headerErr != null) {
+                    throw IllegalStateException(headerErr)
+                }
+
+                val actualExt = if (resolvedTask.media.type == MediaType.HLS_M3U8 && isHlsFmp4) {
+                    "mp4"
+                } else {
+                    MediaUrlResolver.detectActualExtension(rawFile, initialExt)
+                }
+
+                // TS形式はそのままではAndroid標準プレイヤーで再生できないためMP4へ無劣化リマックス
+                val readySourceFile: File
+                val readySourceExt: String
+                if (actualExt == "ts") {
+                    DownloadStateHolder.updateTask(resolvedTask.id) {
+                        it.copy(status = DownloadStatus.CONVERTING, progress = 100, message = "MP4形式へ最適化中...")
+                    }
+                    updateNotification("MP4へ変換中: ${resolvedTask.fileName}", 100, true)
+                    val remuxed = File(cacheDir, "remux_${resolvedTask.id}.mp4").also { tempFiles.add(it) }
+                    if (MediaExtractorHelper.remuxToMp4(rawFile, remuxed) && MediaExtractorHelper.verifyPlayable(remuxed)) {
+                        readySourceFile = remuxed
+                        readySourceExt = "mp4"
+                    } else {
+                        readySourceFile = rawFile
+                        readySourceExt = "ts"
+                    }
+                } else {
+                    readySourceFile = rawFile
+                    readySourceExt = actualExt
                 }
 
                 val finalFile = when {
-                    needExtractM4a -> {
+                    resolvedTask.outputFormat == OutputFormat.M4A_AUDIO && readySourceExt != "m4a" -> {
                         DownloadStateHolder.updateTask(resolvedTask.id) {
                             it.copy(status = DownloadStatus.CONVERTING, progress = 100, message = "M4A音声を抽出中...")
                         }
                         updateNotification("M4A変換中: ${resolvedTask.fileName}", 100, true)
                         val m4aOut = FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, "m4a")
-                        val ok = MediaExtractorHelper.extractM4aAudio(downloadDest, m4aOut)
-                        if (!ok) {
-                            throw IllegalStateException("M4A抽出に失敗しました（非対応コーデックの可能性があります）")
+                        val ok = MediaExtractorHelper.extractM4aAudio(readySourceFile, m4aOut)
+                        if (!ok || !MediaExtractorHelper.verifyPlayable(m4aOut)) {
+                            m4aOut.delete()
+                            throw IllegalStateException("M4A抽出に失敗しました（音声が非対応コーデックの可能性があります。MP3をお試しください）")
                         }
                         m4aOut
                     }
-                    needConvertMp3 -> {
+                    resolvedTask.outputFormat == OutputFormat.MP3_AUDIO && readySourceExt != "mp3" -> {
                         DownloadStateHolder.updateTask(resolvedTask.id) {
                             it.copy(status = DownloadStatus.CONVERTING, progress = 100, message = "MP3へ変換中（少し時間がかかります）...")
                         }
                         updateNotification("MP3変換中: ${resolvedTask.fileName}", 100, true)
                         val mp3Out = FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, "mp3")
-                        val ok = MediaExtractorHelper.extractMp3Audio(downloadDest, mp3Out, cacheDir)
+                        val ok = MediaExtractorHelper.extractMp3Audio(readySourceFile, mp3Out, cacheDir)
                         if (!ok) {
-                            throw IllegalStateException("MP3変換に失敗しました（非対応コーデックの可能性があります）")
+                            mp3Out.delete()
+                            throw IllegalStateException("MP3変換に失敗しました（音声トラックが見つからないか非対応形式です）")
                         }
                         mp3Out
                     }
-                    else -> downloadDest
+                    else -> {
+                        val dest = FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, readySourceExt)
+                        readySourceFile.copyTo(dest, overwrite = true)
+                        if (!MediaExtractorHelper.verifyPlayable(dest)) {
+                            dest.delete()
+                            throw IllegalStateException("取得したファイルが再生可能な形式ではありませんでした（分割断片・暗号化ストリームの可能性があります）")
+                        }
+                        dest
+                    }
                 }
 
-                // ダウンロード・変換完了後、自動で端末の Movies/Nivalis または Music/Nivalis に保存
                 DownloadStateHolder.updateTask(resolvedTask.id) {
                     it.copy(message = "端末フォルダへ保存中...")
                 }
@@ -194,7 +232,7 @@ class DownloadService : Service() {
                     )
                 }
             } finally {
-                tempFile?.delete()
+                tempFiles.forEach { it.delete() }
                 activeJobs.remove(task.id)
                 checkStopSelf()
             }
@@ -238,6 +276,11 @@ class DownloadService : Service() {
 
         client.newCall(reqBuilder.build()).execute().use { res ->
             if (!res.isSuccessful) throw IllegalStateException("HTTPエラー: ${res.code}")
+            val ct = res.header("Content-Type")?.lowercase().orEmpty()
+            if (ct.startsWith("text/html") || ct.startsWith("application/json")) {
+                throw IllegalStateException("動画ではなくWebページ($ct)が返されました")
+            }
+
             val body = res.body ?: throw IllegalStateException("空のレスポンスです")
             val total = body.contentLength()
             var downloaded = 0L
@@ -273,11 +316,14 @@ class DownloadService : Service() {
         }
     }
 
-    private suspend fun downloadHls(task: DownloadTask, dest: File) {
+    /**
+     * HLSストリームをダウンロードし、fMP4形式だった場合は true を返す
+     */
+    private suspend fun downloadHls(task: DownloadTask, dest: File): Boolean {
         DownloadStateHolder.updateTask(task.id) {
             it.copy(message = "HLSプレイリスト解析中...")
         }
-        val segments = HlsHelper.resolveSegmentUrls(
+        val playlist = HlsHelper.resolvePlaylist(
             task.media.url,
             task.media.headers,
             task.media.cookie,
@@ -285,6 +331,13 @@ class DownloadService : Service() {
         )
 
         FileOutputStream(dest).use { output ->
+            // fMP4 HLS の初期化セグメント(#EXT-X-MAP)を先頭に書き込む
+            if (!playlist.initSegmentUrl.isNullOrBlank()) {
+                val initBytes = fetchSegmentWithRetry(playlist.initSegmentUrl, task.media.headers, task.media.cookie)
+                output.write(initBytes)
+            }
+
+            val segments = playlist.segmentUrls
             segments.forEachIndexed { index, segUrl ->
                 if (!serviceScope.isActive) throw CancellationException()
                 val bytes = fetchSegmentWithRetry(segUrl, task.media.headers, task.media.cookie)
@@ -298,6 +351,7 @@ class DownloadService : Service() {
                 updateNotification("${task.fileName} ($percent%)", percent, false)
             }
         }
+        return playlist.isFmp4
     }
 
     private suspend fun fetchSegmentWithRetry(

@@ -3,6 +3,7 @@ package com.astetris.nivalis
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -19,7 +20,7 @@ object FileManagerHelper {
     }
 
     fun sanitizeFileName(raw: String): String {
-        val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+        val cleaned = raw.replace(Regex("""[\\/:*?"<>|]"""), "_").trim()
         val trimmed = if (cleaned.length > 70) cleaned.substring(0, 70) else cleaned
         return if (trimmed.isBlank()) "nivalis_${System.currentTimeMillis()}" else trimmed
     }
@@ -43,6 +44,7 @@ object FileManagerHelper {
             "ts" -> "video/mp2t"
             "m4a" -> "audio/mp4"
             "mp3" -> "audio/mpeg"
+            "aac" -> "audio/aac"
             "ogg" -> "audio/ogg"
             "wav" -> "audio/wav"
             else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
@@ -79,6 +81,7 @@ object FileManagerHelper {
     }
 
     fun exportToMediaStore(context: Context, file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
         val mime = getMimeType(file)
         val isAudio = mime.startsWith("audio/")
         return try {
@@ -89,9 +92,9 @@ object FileManagerHelper {
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                 }
                 val relativePath = if (isAudio) {
-                    "${Environment.DIRECTORY_MUSIC}/Nivalis"
+                    "${Environment.DIRECTORY_MUSIC}/Nivalis/"
                 } else {
-                    "${Environment.DIRECTORY_MOVIES}/Nivalis"
+                    "${Environment.DIRECTORY_MOVIES}/Nivalis/"
                 }
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
@@ -101,13 +104,22 @@ object FileManagerHelper {
                 }
                 val resolver = context.contentResolver
                 val uri = resolver.insert(collection, values) ?: return false
-                resolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { input -> input.copyTo(out) }
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { input -> input.copyTo(out) }
+                    } ?: run {
+                        resolver.delete(uri, null, null)
+                        return false
+                    }
+                    val done = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, done, null, null)
+                    true
+                } catch (_: Exception) {
+                    resolver.delete(uri, null, null)
+                    false
                 }
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                true
             } else {
                 val pubDir = File(
                     Environment.getExternalStoragePublicDirectory(
@@ -116,7 +128,9 @@ object FileManagerHelper {
                     "Nivalis"
                 )
                 if (!pubDir.exists()) pubDir.mkdirs()
-                file.copyTo(File(pubDir, file.name), overwrite = true)
+                val dest = File(pubDir, file.name)
+                file.copyTo(dest, overwrite = true)
+                MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
                 true
             }
         } catch (_: Exception) {
