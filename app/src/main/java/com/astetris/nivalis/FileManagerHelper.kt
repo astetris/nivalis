@@ -48,7 +48,7 @@ object FileManagerHelper {
             "ogg" -> "audio/ogg"
             "wav" -> "audio/wav"
             else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
-                ?: "*/*"
+                ?: "application/octet-stream"
         }
     }
 
@@ -84,54 +84,80 @@ object FileManagerHelper {
         if (!file.exists() || file.length() <= 0L) return false
         val mime = getMimeType(file)
         val isAudio = mime.startsWith("audio/")
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val collection = if (isAudio) {
-                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-                } else {
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                }
-                val relativePath = if (isAudio) {
-                    "${Environment.DIRECTORY_MUSIC}/Nivalis/"
-                } else {
-                    "${Environment.DIRECTORY_MOVIES}/Nivalis/"
-                }
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val resolver = context.contentResolver
-                val uri = resolver.insert(collection, values) ?: return false
-                try {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        file.inputStream().use { input -> input.copyTo(out) }
-                    } ?: run {
-                        resolver.delete(uri, null, null)
-                        return false
-                    }
-                    val done = ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }
-                    resolver.update(uri, done, null, null)
-                    true
-                } catch (_: Exception) {
-                    resolver.delete(uri, null, null)
-                    false
-                }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val primaryCollection = if (isAudio) {
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
             } else {
-                val pubDir = File(
-                    Environment.getExternalStoragePublicDirectory(
-                        if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
-                    ),
-                    "Nivalis"
-                )
-                if (!pubDir.exists()) pubDir.mkdirs()
-                val dest = File(pubDir, file.name)
-                file.copyTo(dest, overwrite = true)
-                MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            }
+            val primaryPath = if (isAudio) {
+                "${Environment.DIRECTORY_MUSIC}/Nivalis"
+            } else {
+                "${Environment.DIRECTORY_MOVIES}/Nivalis"
+            }
+
+            if (insertIntoMediaStoreQ(context, file, primaryCollection, primaryPath, mime)) {
+                return true
+            }
+            // .ts 等で Movies/Music が拒否された場合は Download/Nivalis へフォールバック
+            return insertIntoMediaStoreQ(
+                context,
+                file,
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                "${Environment.DIRECTORY_DOWNLOADS}/Nivalis",
+                mime
+            )
+        }
+
+        return try {
+            val pubDir = File(
+                Environment.getExternalStoragePublicDirectory(
+                    if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                ),
+                "Nivalis"
+            )
+            if (!pubDir.exists()) pubDir.mkdirs()
+            val dest = File(pubDir, file.name)
+            file.copyTo(dest, overwrite = true)
+            MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun insertIntoMediaStoreQ(
+        context: Context,
+        file: File,
+        collection: android.net.Uri,
+        relativePath: String,
+        mime: String
+    ): Boolean {
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(collection, values) ?: return false
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { input -> input.copyTo(out) }
+                } ?: run {
+                    resolver.delete(uri, null, null)
+                    return false
+                }
+                val done = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                resolver.update(uri, done, null, null)
                 true
+            } catch (_: Exception) {
+                resolver.delete(uri, null, null)
+                false
             }
         } catch (_: Exception) {
             false

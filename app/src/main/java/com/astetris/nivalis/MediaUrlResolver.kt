@@ -39,14 +39,6 @@ object MediaUrlResolver {
         return AD_HOST_PATTERNS.any { lower.contains(it) }
     }
 
-    /**
-     * MSE/DASHの分割チャンクURL（単体では再生できない断片）を除外
-     */
-    fun isChunkedFragmentUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        return lower.contains("range=") || lower.contains("&sq=") || lower.contains("?sq=")
-    }
-
     fun extractExtension(rawUrl: String): String {
         val clean = rawUrl.substringBefore('#').substringBefore('?')
         val dot = clean.lastIndexOf('.')
@@ -56,7 +48,7 @@ object MediaUrlResolver {
     }
 
     fun detectMediaType(url: String, mimeType: String? = null): MediaType? {
-        if (isAdUrl(url) || isChunkedFragmentUrl(url)) return null
+        if (isAdUrl(url)) return null
         val ext = extractExtension(url)
         if (ext == "ts" || ext == "m4s") return null
         val ct = mimeType?.lowercase().orEmpty()
@@ -73,7 +65,7 @@ object MediaUrlResolver {
     }
 
     fun shouldProbeForMedia(url: String, headers: Map<String, String>): Boolean {
-        if (isAdUrl(url) || isChunkedFragmentUrl(url)) return false
+        if (isAdUrl(url)) return false
         val ext = extractExtension(url)
         if (ext in IGNORED_EXTENSIONS) return false
         val hasRange = headers.keys.any { it.equals("Range", ignoreCase = true) }
@@ -100,30 +92,21 @@ object MediaUrlResolver {
         }
     }
 
-    /**
-     * ダウンロード済みファイルの先頭バイトを検査し、HTML/JSONならエラー理由を返す
-     */
     fun validateDownloadedHeader(file: File): String? {
-        if (!file.exists() || file.length() < 64L) {
-            return "ファイルが空または極端に小さいため再生できません"
+        if (!file.exists() || file.length() == 0L) {
+            return "ダウンロード結果が空ファイル(0B)でした"
         }
         val head = ByteArray(256)
         val read = file.inputStream().use { it.read(head) }
         if (read <= 0) return "ファイルの中身を読み取れませんでした"
 
         val ascii = String(head, 0, read, Charsets.US_ASCII).trimStart().lowercase()
-        if (ascii.startsWith("<!doctype") || ascii.startsWith("<html") || ascii.startsWith("<head") || ascii.startsWith("<?xml")) {
-            return "動画データではなくWebページ(HTML/XML)が返されました（ログイン・アクセス制限の可能性があります）"
-        }
-        if (ascii.startsWith("{") && ascii.contains("\"")) {
-            return "動画データではなくJSON応答が返されました"
+        if (ascii.startsWith("<!doctype html") || ascii.startsWith("<html")) {
+            return "動画データではなくHTMLページが返されました（アクセス制限・ログイン期限切れの可能性があります）"
         }
         return null
     }
 
-    /**
-     * 先頭マジックバイトから実際のコンテナ拡張子を推定
-     */
     fun detectActualExtension(file: File, fallbackExt: String): String {
         val head = ByteArray(16)
         val read = try {
@@ -135,7 +118,7 @@ object MediaUrlResolver {
             head[6] == 'y'.code.toByte() && head[7] == 'p'.code.toByte()
         ) {
             val brand = String(head, 8, 4, Charsets.US_ASCII).lowercase()
-            return if (brand.startsWith("m4a")) "m4a" else if (fallbackExt == "m4a") "m4a" else "mp4"
+            return if (brand.startsWith("m4a") || fallbackExt == "m4a") "m4a" else "mp4"
         }
         if (read >= 4 && head[0] == 0x1A.toByte() && head[1] == 0x45.toByte() &&
             head[2] == 0xDF.toByte() && head[3] == 0xA3.toByte()
@@ -144,10 +127,6 @@ object MediaUrlResolver {
         }
         if (read >= 3 && head[0] == 'I'.code.toByte() && head[1] == 'D'.code.toByte() && head[2] == '3'.code.toByte()) {
             return "mp3"
-        }
-        if (read >= 2 && head[0] == 0xFF.toByte() && (head[1].toInt() and 0xE0) == 0xE0) {
-            val layer = (head[1].toInt() shr 1) and 0x03
-            return if (layer == 0) "aac" else "mp3"
         }
         if (read >= 4 && head[0] == 'O'.code.toByte() && head[1] == 'g'.code.toByte() &&
             head[2] == 'g'.code.toByte() && head[3] == 'S'.code.toByte()

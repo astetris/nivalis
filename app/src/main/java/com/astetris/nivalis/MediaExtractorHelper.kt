@@ -16,9 +16,6 @@ import java.nio.ByteOrder
 
 object MediaExtractorHelper {
 
-    /**
-     * ファイルがAndroidで実際に映像または音声として読み込めるか検証する
-     */
     fun verifyPlayable(file: File): Boolean {
         if (!file.exists() || file.length() < 128L) return false
         val retriever = MediaMetadataRetriever()
@@ -38,9 +35,6 @@ object MediaExtractorHelper {
         }
     }
 
-    /**
-     * HLSのTS結合ファイル等をAndroid標準プレイヤーで再生できるMP4コンテナへ無劣化リマックスする
-     */
     fun remuxToMp4(inputFile: File, outputFile: File): Boolean {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
@@ -62,7 +56,6 @@ object MediaExtractorHelper {
                         lastPtsMap[i] = -1L
                         extractor.selectTrack(i)
                     } catch (_: Exception) {
-                        // MP4コンテナ非対応トラックはスキップ
                     }
                 }
             }
@@ -100,7 +93,7 @@ object MediaExtractorHelper {
                 extractor.advance()
             }
 
-            true
+            outputFile.exists() && outputFile.length() > 1024L
         } catch (_: Exception) {
             outputFile.delete()
             false
@@ -121,9 +114,6 @@ object MediaExtractorHelper {
         }
     }
 
-    /**
-     * 動画ファイルから音声トラックを無劣化でM4Aへ抽出する（PTS単調増加を保証）
-     */
     fun extractM4aAudio(inputFile: File, outputFile: File): Boolean {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
@@ -172,7 +162,7 @@ object MediaExtractorHelper {
                 muxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo)
                 extractor.advance()
             }
-            true
+            outputFile.exists() && outputFile.length() > 512L
         } catch (_: Exception) {
             outputFile.delete()
             false
@@ -193,12 +183,10 @@ object MediaExtractorHelper {
         }
     }
 
-    /**
-     * 動画・音声ファイルをMediaCodecで16-bit PCMへデコードし、jump3r(LAME)で192kbps MP3へ変換する
-     */
     fun extractMp3Audio(inputFile: File, outputFile: File, cacheDir: File): Boolean {
         val tempWav = File(cacheDir, "tmp_pcm_${System.currentTimeMillis()}.wav")
         return try {
+            outputFile.parentFile?.mkdirs()
             val decoded = decodeAudioTo16BitWav(inputFile, tempWav)
             if (!decoded || !tempWav.exists() || tempWav.length() <= 44L) {
                 return false
@@ -207,8 +195,8 @@ object MediaExtractorHelper {
             val main = de.sciss.jump3r.Main()
             main.run(arrayOf("-b", "192", tempWav.absolutePath, outputFile.absolutePath))
 
-            outputFile.exists() && outputFile.length() > 1024L && verifyPlayable(outputFile)
-        } catch (_: Exception) {
+            outputFile.exists() && outputFile.length() > 512L
+        } catch (_: Throwable) {
             outputFile.delete()
             false
         } finally {
@@ -235,8 +223,16 @@ object MediaExtractorHelper {
             if (audioTrackIndex < 0 || audioFormat == null) return false
 
             val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return false
-            var sampleRate = audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var channelCount = audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                44100
+            }
+            var channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else {
+                2
+            }
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
             extractor.selectTrack(audioTrackIndex)
@@ -315,7 +311,7 @@ object MediaExtractorHelper {
             val outChannels = if (channelCount <= 1) 1 else 2
             writeWavHeader(wavFile, totalPcmBytes, sampleRate, outChannels, 16)
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             wavFile.delete()
             false
         } finally {
@@ -348,7 +344,6 @@ object MediaExtractorHelper {
             ShortArray(count) { bb.short }
         }
 
-        // 3ch以上の場合は先頭2ch(L/R)へダウンミックス
         val finalShorts = if (channels > 2) {
             val frames = shorts.size / channels
             val out = ShortArray(frames * 2)
