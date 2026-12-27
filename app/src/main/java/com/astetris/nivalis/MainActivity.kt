@@ -2,11 +2,13 @@ package com.astetris.nivalis
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -23,6 +25,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -102,6 +105,16 @@ class MainActivity : AppCompatActivity() {
         handleSharedIntent(intent)
     }
 
+    override fun onPause() {
+        super.onPause()
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        CookieManager.getInstance().flush()
+    }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -162,10 +175,19 @@ class MainActivity : AppCompatActivity() {
         settings.mediaPlaybackRequiresUserGesture = false
         settings.loadWithOverviewMode = true
         settings.useWideViewPort = true
-        currentUserAgent = settings.userAgentString
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(true)
 
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        // WebView識別子("; wv")を除外して通常のChrome相当UAにする
+        val cleanUa = settings.userAgentString
+            .replace("; wv", "")
+            .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
+        settings.userAgentString = cleanUa
+        currentUserAgent = cleanUa
+
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
 
         webView.addJavascriptInterface(MediaJsBridge(), "NivalisBridge")
 
@@ -177,6 +199,17 @@ class MainActivity : AppCompatActivity() {
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 if (!title.isNullOrBlank()) currentPageTitle = title
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                openPopupWebView(transport, resultMsg)
+                return true
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -210,6 +243,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!url.isNullOrBlank()) etUrl.setText(url)
+                CookieManager.getInstance().flush()
                 injectMediaScannerJs()
             }
 
@@ -245,6 +279,67 @@ class MainActivity : AppCompatActivity() {
                 return super.shouldInterceptRequest(view, request)
             }
         }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openPopupWebView(transport: WebView.WebViewTransport, resultMsg: Message) {
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
+        val rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val closeBtn = Button(this).apply {
+            text = "認証ウィンドウを閉じる"
+            setOnClickListener { dialog.dismiss() }
+        }
+
+        val popupWebView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.userAgentString = currentUserAgent
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            settings.setSupportMultipleWindows(false)
+        }
+
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(popupWebView, true)
+
+        popupWebView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                CookieManager.getInstance().flush()
+            }
+        }
+
+        popupWebView.webChromeClient = object : WebChromeClient() {
+            override fun onCloseWindow(window: WebView?) {
+                CookieManager.getInstance().flush()
+                if (dialog.isShowing) dialog.dismiss()
+            }
+        }
+
+        rootLayout.addView(closeBtn)
+        rootLayout.addView(popupWebView)
+        dialog.setContentView(rootLayout)
+
+        dialog.setOnDismissListener {
+            CookieManager.getInstance().flush()
+            popupWebView.destroy()
+        }
+
+        dialog.show()
+        transport.webView = popupWebView
+        resultMsg.sendToTarget()
     }
 
     private fun detectMediaTypeFromPath(path: String): MediaType? {
