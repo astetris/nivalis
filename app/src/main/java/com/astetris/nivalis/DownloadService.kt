@@ -106,7 +106,6 @@ class DownloadService : Service() {
                     it.copy(status = DownloadStatus.DOWNLOADING, progress = 0, message = "URL解析・接続中...")
                 }
 
-                // 3xxリダイレクト解決とMIME取得
                 val resolved = MediaUrlResolver.resolveWithRetry(
                     startUrl = task.media.url,
                     headers = task.media.headers,
@@ -126,8 +125,9 @@ class DownloadService : Service() {
                 val safeBaseName = FileManagerHelper.sanitizeFileName(resolvedTask.fileName)
                 val sourceExt = MediaUrlResolver.inferExtension(effectiveUrl, effectiveMime, effectiveType)
                 val needExtractM4a = resolvedTask.outputFormat == OutputFormat.M4A_AUDIO && sourceExt != "m4a"
+                val needConvertMp3 = resolvedTask.outputFormat == OutputFormat.MP3_AUDIO && sourceExt != "mp3"
 
-                val downloadDest = if (needExtractM4a) {
+                val downloadDest = if (needExtractM4a || needConvertMp3) {
                     File(cacheDir, "tmp_${resolvedTask.id}.$sourceExt").also { tempFile = it }
                 } else {
                     FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, sourceExt)
@@ -139,26 +139,46 @@ class DownloadService : Service() {
                     downloadDirectWithRetry(resolvedTask, downloadDest)
                 }
 
-                val finalFile = if (needExtractM4a) {
-                    DownloadStateHolder.updateTask(resolvedTask.id) {
-                        it.copy(status = DownloadStatus.CONVERTING, progress = 100, message = "M4A音声を抽出中...")
+                val finalFile = when {
+                    needExtractM4a -> {
+                        DownloadStateHolder.updateTask(resolvedTask.id) {
+                            it.copy(status = DownloadStatus.CONVERTING, progress = 100, message = "M4A音声を抽出中...")
+                        }
+                        updateNotification("M4A変換中: ${resolvedTask.fileName}", 100, true)
+                        val m4aOut = FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, "m4a")
+                        val ok = MediaExtractorHelper.extractM4aAudio(downloadDest, m4aOut)
+                        if (!ok) {
+                            throw IllegalStateException("M4A抽出に失敗しました（非対応コーデックの可能性があります）")
+                        }
+                        m4aOut
                     }
-                    updateNotification("M4A変換中: ${resolvedTask.fileName}", 100, true)
-                    val m4aOut = FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, "m4a")
-                    val ok = MediaExtractorHelper.extractM4aAudio(downloadDest, m4aOut)
-                    if (!ok) {
-                        throw IllegalStateException("音声抽出に失敗しました（非対応コーデックの可能性があります）")
+                    needConvertMp3 -> {
+                        DownloadStateHolder.updateTask(resolvedTask.id) {
+                            it.copy(status = DownloadStatus.CONVERTING, progress = 100, message = "MP3へ変換中（少し時間がかかります）...")
+                        }
+                        updateNotification("MP3変換中: ${resolvedTask.fileName}", 100, true)
+                        val mp3Out = FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, "mp3")
+                        val ok = MediaExtractorHelper.extractMp3Audio(downloadDest, mp3Out, cacheDir)
+                        if (!ok) {
+                            throw IllegalStateException("MP3変換に失敗しました（非対応コーデックの可能性があります）")
+                        }
+                        mp3Out
                     }
-                    m4aOut
-                } else {
-                    downloadDest
+                    else -> downloadDest
                 }
+
+                // ダウンロード・変換完了後、自動で端末の Movies/Nivalis または Music/Nivalis に保存
+                DownloadStateHolder.updateTask(resolvedTask.id) {
+                    it.copy(message = "端末フォルダへ保存中...")
+                }
+                val exported = FileManagerHelper.exportToMediaStore(applicationContext, finalFile)
+                val savedNote = if (exported) "（端末に保存済）" else "（アプリ内に保存）"
 
                 DownloadStateHolder.updateTask(resolvedTask.id) {
                     it.copy(
                         status = DownloadStatus.COMPLETED,
                         progress = 100,
-                        message = "完了: ${finalFile.name}",
+                        message = "完了: ${finalFile.name} $savedNote",
                         outputFilePath = finalFile.absolutePath
                     )
                 }

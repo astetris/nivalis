@@ -11,8 +11,8 @@ android {
         applicationId = "com.astetris.nivalis"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.0.4"
     }
 
     buildTypes {
@@ -36,6 +36,7 @@ android {
 }
 
 dependencies {
+    implementation("de.sciss:jump3r:1.0.5")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")

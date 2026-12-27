@@ -15,7 +15,8 @@ enum class MediaType(val label: String) {
 
 enum class OutputFormat(val label: String) {
     ORIGINAL("元の形式"),
-    M4A_AUDIO("M4A音声抽出")
+    M4A_AUDIO("M4A音声抽出"),
+    MP3_AUDIO("MP3音声変換")
 }
 
 enum class DownloadStatus {

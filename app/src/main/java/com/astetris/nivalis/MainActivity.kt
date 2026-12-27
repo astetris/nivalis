@@ -499,10 +499,26 @@ class MainActivity : AppCompatActivity() {
         rv.layoutManager = LinearLayoutManager(this)
         rv.adapter = DetectedAdapter(items) { media, format ->
             dialog.dismiss()
-            showConfirmDownloadDialog(media, format)
+            if (format == OutputFormat.M4A_AUDIO) {
+                showAudioFormatChoiceDialog(media)
+            } else {
+                showConfirmDownloadDialog(media, format)
+            }
         }
         dialog.setContentView(view)
         dialog.show()
+    }
+
+    private fun showAudioFormatChoiceDialog(media: DetectedMedia) {
+        val options = arrayOf("MP3 で保存 (192kbps)", "M4A で保存 (無劣化・高速)")
+        AlertDialog.Builder(this)
+            .setTitle("音声の保存形式を選択")
+            .setItems(options) { _, which ->
+                val format = if (which == 0) OutputFormat.MP3_AUDIO else OutputFormat.M4A_AUDIO
+                showConfirmDownloadDialog(media, format)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun showDirectUrlInputDialog() {
@@ -512,13 +528,15 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("動画・音声URLを直接ダウンロード")
             .setView(input)
-            .setPositiveButton("元の形式で保存") { _, _ ->
+            .setPositiveButton("MP3で保存") { _, _ ->
+                startDirectUrlDownload(input.text.toString(), OutputFormat.MP3_AUDIO)
+            }
+            .setNeutralButton("元の形式で保存") { _, _ ->
                 startDirectUrlDownload(input.text.toString(), OutputFormat.ORIGINAL)
             }
-            .setNeutralButton("M4A音声抽出") { _, _ ->
+            .setNegativeButton("M4Aで保存") { _, _ ->
                 startDirectUrlDownload(input.text.toString(), OutputFormat.M4A_AUDIO)
             }
-            .setNegativeButton("キャンセル", null)
             .show()
     }
 
@@ -551,7 +569,7 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("${format.label} として保存")
-            .setMessage("保存先フォルダ: $folderLabel")
+            .setMessage("保存先: $folderLabel\n※完了後、端末の Music/Nivalis または Movies/Nivalis にも自動保存されます")
             .setView(editText)
             .setPositiveButton("ダウンロード開始") { _, _ ->
                 val name = editText.text.toString().ifBlank { "nivalis_media" }
@@ -797,6 +815,7 @@ class MainActivity : AppCompatActivity() {
             holder.tvMeta.text = item.type.label + durationText
             holder.tvUrl.text = item.url
             holder.btnVideo.setOnClickListener { onSelect(item, OutputFormat.ORIGINAL) }
+            holder.btnM4a.text = "MP3/M4A"
             holder.btnM4a.setOnClickListener { onSelect(item, OutputFormat.M4A_AUDIO) }
         }
 
