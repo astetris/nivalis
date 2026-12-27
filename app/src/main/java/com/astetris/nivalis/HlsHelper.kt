@@ -36,7 +36,7 @@ object HlsHelper {
             while (i < lines.size) {
                 val line = lines[i]
                 if (line.startsWith("#EXT-X-STREAM-INF")) {
-                    val bwRegex = Regex("BANDWIDTH=(\d+)")
+                    val bwRegex = Regex("""BANDWIDTH=(\d+)""")
                     val bw = bwRegex.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                     var j = i + 1
                     while (j < lines.size && lines[j].startsWith("#")) j++

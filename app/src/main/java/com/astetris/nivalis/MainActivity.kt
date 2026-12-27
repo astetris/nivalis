@@ -192,7 +192,7 @@ class MainActivity : AppCompatActivity() {
         // WebView識別子("; wv")を除外して通常のChrome相当UAにする
         val cleanUa = settings.userAgentString
             .replace("; wv", "")
-            .replace(Regex("Version/\d+\.\d+\s*"), "")
+            .replace(Regex("""Version/\d+\.\d+\s*"""), "")
         settings.userAgentString = cleanUa
         currentUserAgent = cleanUa
 
@@ -432,7 +432,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleSharedIntent(intent: Intent?): Boolean {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return false
-            val urlRegex = Regex("https?://\S+")
+            val urlRegex = Regex("""https?://\S+""")
             val url = urlRegex.find(sharedText)?.value ?: sharedText
             bottomNav.selectedItemId = R.id.nav_browser
             loadUserInput(url)
