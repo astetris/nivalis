@@ -14,6 +14,10 @@ object MediaUrlResolver {
 
     private val VIDEO_EXTENSIONS = setOf("mp4", "webm")
     private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "aac", "ogg", "wav")
+    private val IGNORED_EXTENSIONS = setOf(
+        "ts", "m4s", "js", "css", "png", "jpg", "jpeg", "gif", "webp", "svg",
+        "ico", "woff", "woff2", "ttf", "html", "htm", "json", "xml", "vtt"
+    )
     private val AD_HOST_PATTERNS = listOf(
         "unityads.unity3d.com",
         "doubleclick.net",
@@ -47,13 +51,29 @@ object MediaUrlResolver {
         val ext = extractExtension(url)
         if (ext == "ts" || ext == "m4s") return null
         val ct = mimeType?.lowercase().orEmpty()
+        val lowerUrl = url.lowercase()
 
         return when {
             ext == "m3u8" || ct.contains("mpegurl") -> MediaType.HLS_M3U8
             ext in AUDIO_EXTENSIONS || ct.startsWith("audio/") -> MediaType.AUDIO
             ext in VIDEO_EXTENSIONS || ct.startsWith("video/") -> MediaType.MP4
+            lowerUrl.contains("mime=audio") || lowerUrl.contains("audio%2f") -> MediaType.AUDIO
+            lowerUrl.contains("mime=video") || lowerUrl.contains("video%2f") -> MediaType.MP4
             else -> null
         }
+    }
+
+    /**
+     * 拡張子がないURLでもRangeヘッダー付き・メディア系キーワードがある場合はプローブ対象にする
+     */
+    fun shouldProbeForMedia(url: String, headers: Map<String, String>): Boolean {
+        if (isAdUrl(url)) return false
+        val ext = extractExtension(url)
+        if (ext in IGNORED_EXTENSIONS) return false
+        val hasRange = headers.keys.any { it.equals("Range", ignoreCase = true) }
+        if (hasRange) return true
+        val lower = url.lowercase()
+        return lower.contains("/video") || lower.contains("/media") || lower.contains("stream") || lower.contains("m3u8")
     }
 
     fun inferExtension(url: String, mimeType: String?, mediaType: MediaType): String {
@@ -149,8 +169,8 @@ object MediaUrlResolver {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = false
             requestMethod = method
-            connectTimeout = 10_000
-            readTimeout = 10_000
+            connectTimeout = 8_000
+            readTimeout = 8_000
             headers.forEach { (k, v) ->
                 if (!k.equals("Range", ignoreCase = true) || method == "GET") {
                     setRequestProperty(k, v)

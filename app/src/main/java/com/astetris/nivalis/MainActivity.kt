@@ -40,11 +40,13 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
@@ -73,6 +75,8 @@ class MainActivity : AppCompatActivity() {
     private var currentPageTitle: String = "nivalis_media"
     @Volatile
     private var currentUserAgent: String = ""
+
+    private val probedUrls = ConcurrentHashMap.newKeySet<String>()
 
     private val bridgeScriptText: String by lazy {
         try {
@@ -175,6 +179,10 @@ class MainActivity : AppCompatActivity() {
             injectMediaScannerJs()
             showDetectedMediaSheet()
         }
+        fabDownload.setOnLongClickListener {
+            showDirectUrlInputDialog()
+            true
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -189,7 +197,6 @@ class MainActivity : AppCompatActivity() {
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.setSupportMultipleWindows(true)
 
-        // WebView識別子("; wv")を除外して通常のChrome相当UAにする
         val cleanUa = settings.userAgentString
             .replace("; wv", "")
             .replace(Regex("""Version/\d+\.\d+\s*"""), "")
@@ -251,6 +258,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 if (!url.isNullOrBlank()) etUrl.setText(url)
+                probedUrls.clear()
                 DownloadStateHolder.clearDetectedMedia()
             }
 
@@ -273,14 +281,18 @@ class MainActivity : AppCompatActivity() {
             ): WebResourceResponse? {
                 val req = request ?: return null
                 val url = req.url.toString()
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    return super.shouldInterceptRequest(view, request)
+                }
+
+                val headers = req.requestHeaders.toMutableMap()
+                if (!headers.containsKey("User-Agent") && currentUserAgent.isNotBlank()) {
+                    headers["User-Agent"] = currentUserAgent
+                }
+                val cookie = CookieManager.getInstance().getCookie(url)
 
                 val mediaType = MediaUrlResolver.detectMediaType(url)
                 if (mediaType != null) {
-                    val cookie = CookieManager.getInstance().getCookie(url)
-                    val headers = req.requestHeaders.toMutableMap()
-                    if (!headers.containsKey("User-Agent") && currentUserAgent.isNotBlank()) {
-                        headers["User-Agent"] = currentUserAgent
-                    }
                     DownloadStateHolder.addDetectedMedia(
                         DetectedMedia(
                             url = url,
@@ -290,6 +302,30 @@ class MainActivity : AppCompatActivity() {
                             cookie = cookie
                         )
                     )
+                } else if (MediaUrlResolver.shouldProbeForMedia(url, headers) && probedUrls.size < 40 && probedUrls.add(url)) {
+                    // 拡張子なし動画ストリーム等をバックグラウンドでContent-Type判定
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val resolved = MediaUrlResolver.resolveWithRetry(
+                            startUrl = url,
+                            headers = headers,
+                            cookie = cookie,
+                            maxRedirects = 3,
+                            maxRetries = 0
+                        ) ?: return@launch
+                        val detected = MediaUrlResolver.detectMediaType(resolved.finalUrl, resolved.contentType)
+                        if (detected != null) {
+                            DownloadStateHolder.addDetectedMedia(
+                                DetectedMedia(
+                                    url = resolved.finalUrl,
+                                    type = detected,
+                                    titleHint = currentPageTitle,
+                                    headers = headers,
+                                    cookie = cookie,
+                                    mimeType = resolved.contentType
+                                )
+                            )
+                        }
+                    }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
@@ -444,7 +480,15 @@ class MainActivity : AppCompatActivity() {
     private fun showDetectedMediaSheet() {
         val items = DownloadStateHolder.detectedMedia.value
         if (items.isEmpty()) {
-            Toast.makeText(this, "まだ動画が検知されていません。ページ内で動画を再生してみてください。", Toast.LENGTH_SHORT).show()
+            AlertDialog.Builder(this)
+                .setTitle("メディア未検知")
+                .setMessage("ページ内で動画を再生するか、動画URLを直接入力してダウンロードできます。（検知ボタン長押しでも直接入力できます）")
+                .setPositiveButton("URLを直接入力") { _, _ -> showDirectUrlInputDialog() }
+                .setNegativeButton("再スキャン") { _, _ ->
+                    injectMediaScannerJs()
+                    Toast.makeText(this, "ページを再スキャンしました", Toast.LENGTH_SHORT).show()
+                }
+                .show()
             return
         }
 
@@ -459,6 +503,43 @@ class MainActivity : AppCompatActivity() {
         }
         dialog.setContentView(view)
         dialog.show()
+    }
+
+    private fun showDirectUrlInputDialog() {
+        val input = EditText(this).apply {
+            hint = "https://... (.mp4 / .m3u8 / .mp3 など)"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("動画・音声URLを直接ダウンロード")
+            .setView(input)
+            .setPositiveButton("元の形式で保存") { _, _ ->
+                startDirectUrlDownload(input.text.toString(), OutputFormat.ORIGINAL)
+            }
+            .setNeutralButton("M4A音声抽出") { _, _ ->
+                startDirectUrlDownload(input.text.toString(), OutputFormat.M4A_AUDIO)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun startDirectUrlDownload(rawUrl: String, format: OutputFormat) {
+        val url = rawUrl.trim()
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            Toast.makeText(this, "http:// または https:// から始まるURLを入力してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val mediaType = MediaUrlResolver.detectMediaType(url) ?: MediaType.MP4
+        val cookie = CookieManager.getInstance().getCookie(url)
+        val headers = mutableMapOf<String, String>()
+        if (currentUserAgent.isNotBlank()) headers["User-Agent"] = currentUserAgent
+        val media = DetectedMedia(
+            url = url,
+            type = mediaType,
+            titleHint = currentPageTitle.ifBlank { "nivalis_direct" },
+            headers = headers,
+            cookie = cookie
+        )
+        showConfirmDownloadDialog(media, format)
     }
 
     private fun showConfirmDownloadDialog(media: DetectedMedia, format: OutputFormat) {
@@ -686,7 +767,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Adapters
     class DetectedAdapter(
         private val items: List<DetectedMedia>,
         private val onSelect: (DetectedMedia, OutputFormat) -> Unit

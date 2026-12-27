@@ -9,7 +9,6 @@
 
   const seenUrls = new Set();
 
-  // 広告・計測系ドメインを検知対象から除外
   const AD_HOST_PATTERNS = [
     "unityads.unity3d.com",
     "doubleclick.net",
@@ -43,7 +42,7 @@
     }
   }
 
-  function guessMimeType(ext) {
+  function guessMimeType(ext, url) {
     switch (ext) {
       case "mp4": return "video/mp4";
       case "webm": return "video/webm";
@@ -53,8 +52,12 @@
       case "aac": return "audio/aac";
       case "ogg": return "audio/ogg";
       case "wav": return "audio/wav";
-      default: return "";
     }
+    const lower = (url || "").toLowerCase();
+    if (lower.includes("m3u8") || lower.includes("mpegurl")) return "application/x-mpegURL";
+    if (lower.includes("mime=video") || lower.includes("video%2f") || lower.includes("video/")) return "video/mp4";
+    if (lower.includes("mime=audio") || lower.includes("audio%2f") || lower.includes("audio/")) return "audio/mp4";
+    return "";
   }
 
   function toAbsoluteUrl(url) {
@@ -76,13 +79,16 @@
     if (isAdUrl(absUrl)) return;
 
     const ext = extractExtension(absUrl);
-    if (ext === "ts" || ext === "m4s") return;
+    if (ext === "ts" || ext === "m4s" || ext === "vtt" || ext === "jpg" || ext === "png" || ext === "webp" || ext === "js" || ext === "css") {
+      return;
+    }
 
-    const mime = ((meta && meta.mimeType) || guessMimeType(ext) || "").toLowerCase();
+    const forceAccept = !!(meta && meta.fromMediaElement);
+    const mime = ((meta && meta.mimeType) || guessMimeType(ext, absUrl) || "").toLowerCase();
     const supportedExt = ["mp4", "webm", "m3u8", "mp3", "m4a", "aac", "ogg", "wav"].includes(ext);
     const isMediaMime = mime.startsWith("video/") || mime.startsWith("audio/") || mime.includes("mpegurl");
-    if (!supportedExt && !isMediaMime) return;
 
+    if (!forceAccept && !supportedExt && !isMediaMime) return;
     if (seenUrls.has(absUrl)) return;
     seenUrls.add(absUrl);
 
@@ -110,36 +116,66 @@
 
   function attachMediaElement(el) {
     if (!el) return;
+    const isAudio = el.tagName && el.tagName.toLowerCase() === "audio";
+    const fallbackMime = isAudio ? "audio/mp4" : "video/mp4";
+
     const report = () => {
       const duration = el.duration;
-      if (el.currentSrc) notifyMedia(el.currentSrc, { duration });
-      if (el.src) notifyMedia(el.src, { duration });
+      if (el.currentSrc) notifyMedia(el.currentSrc, { duration, fromMediaElement: true, mimeType: fallbackMime });
+      if (el.src) notifyMedia(el.src, { duration, fromMediaElement: true, mimeType: fallbackMime });
       el.querySelectorAll("source").forEach((s) => {
-        if (s.src) notifyMedia(s.src, { duration, mimeType: s.type || "" });
+        if (s.src) notifyMedia(s.src, { duration, fromMediaElement: true, mimeType: s.type || fallbackMime });
       });
     };
 
     if (!el.__nivalisHooked__) {
       el.__nivalisHooked__ = true;
-      ["loadedmetadata", "canplay", "playing", "loadeddata"].forEach((evt) => {
+      ["loadstart", "loadedmetadata", "canplay", "playing", "play", "loadeddata"].forEach((evt) => {
         el.addEventListener(evt, report, { passive: true });
       });
     }
     report();
   }
 
+  function scanPerformanceResources() {
+    try {
+      if (!window.performance || typeof window.performance.getEntriesByType !== "function") return;
+      const entries = window.performance.getEntriesByType("resource") || [];
+      entries.forEach((entry) => {
+        if (!entry || !entry.name) return;
+        const fromEl = entry.initiatorType === "video" || entry.initiatorType === "audio";
+        notifyMedia(entry.name, { fromMediaElement: fromEl });
+      });
+    } catch (_) {}
+  }
+
   function scanDom() {
     try {
       document.querySelectorAll("video, audio").forEach(attachMediaElement);
       document.querySelectorAll("source").forEach((s) => {
-        if (s.src) notifyMedia(s.src, { mimeType: s.type || "" });
+        if (s.src) notifyMedia(s.src, { fromMediaElement: true, mimeType: s.type || "" });
       });
+      scanPerformanceResources();
     } catch (_) {}
   }
 
   window.__NIVALIS_RESCAN__ = function () {
     scanDom();
   };
+
+  // PerformanceObserverで遅延読み込みリソースをリアルタイム監視
+  try {
+    if (typeof PerformanceObserver === "function") {
+      const po = new PerformanceObserver((list) => {
+        list.getEntries().forEach((entry) => {
+          if (!entry || !entry.name) return;
+          const fromEl = entry.initiatorType === "video" || entry.initiatorType === "audio";
+          notifyMedia(entry.name, { fromMediaElement: fromEl });
+        });
+      });
+      po.observe({ type: "resource", buffered: true });
+    }
+  } catch (_) {}
 
   try {
     const observer = new MutationObserver(() => scanDom());
