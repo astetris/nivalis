@@ -41,8 +41,10 @@ import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -71,6 +73,14 @@ class MainActivity : AppCompatActivity() {
     private var currentPageTitle: String = "nivalis_media"
     @Volatile
     private var currentUserAgent: String = ""
+
+    private val bridgeScriptText: String by lazy {
+        try {
+            assets.open("nivalis_media_bridge.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Exception) {
+            ""
+        }
+    }
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -162,6 +172,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         fabDownload.setOnClickListener {
+            injectMediaScannerJs()
             showDetectedMediaSheet()
         }
     }
@@ -181,7 +192,7 @@ class MainActivity : AppCompatActivity() {
         // WebView識別子("; wv")を除外して通常のChrome相当UAにする
         val cleanUa = settings.userAgentString
             .replace("; wv", "")
-            .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
+            .replace(Regex("Version/\d+\.\d+\s*"), "")
         settings.userAgentString = cleanUa
         currentUserAgent = cleanUa
 
@@ -195,6 +206,9 @@ class MainActivity : AppCompatActivity() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progressBarWeb.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
                 progressBarWeb.progress = newProgress
+                if (newProgress >= 80) {
+                    injectMediaScannerJs()
+                }
             }
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -247,19 +261,20 @@ class MainActivity : AppCompatActivity() {
                 injectMediaScannerJs()
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (!url.isNullOrBlank()) etUrl.setText(url)
+                injectMediaScannerJs()
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val req = request ?: return null
                 val url = req.url.toString()
-                val path = req.url.path?.lowercase().orEmpty()
 
-                if (path.endsWith(".ts") || path.endsWith(".m4s")) {
-                    return super.shouldInterceptRequest(view, request)
-                }
-
-                val mediaType = detectMediaTypeFromPath(path)
+                val mediaType = MediaUrlResolver.detectMediaType(url)
                 if (mediaType != null) {
                     val cookie = CookieManager.getInstance().getCookie(url)
                     val headers = req.requestHeaders.toMutableMap()
@@ -342,37 +357,51 @@ class MainActivity : AppCompatActivity() {
         resultMsg.sendToTarget()
     }
 
-    private fun detectMediaTypeFromPath(path: String): MediaType? {
-        return when {
-            path.endsWith(".m3u8") -> MediaType.HLS_M3U8
-            path.endsWith(".mp4") || path.endsWith(".webm") -> MediaType.MP4
-            path.endsWith(".m4a") || path.endsWith(".mp3") || path.endsWith(".ogg") || path.endsWith(".wav") -> MediaType.AUDIO
-            else -> null
-        }
-    }
-
     private fun injectMediaScannerJs() {
-        val js = """
-            (function() {
-                try {
-                    var els = document.querySelectorAll('video, audio, source');
-                    els.forEach(function(el) {
-                        var src = el.currentSrc || el.src;
-                        if (src && (src.startsWith('http://') || src.startsWith('https://'))) {
-                            NivalisBridge.onMediaFound(src, document.title || 'nivalis_media', location.href);
-                        }
-                    });
-                } catch(e) {}
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
+        val script = bridgeScriptText
+        if (script.isNotBlank()) {
+            webView.evaluateJavascript(script, null)
+        }
     }
 
     inner class MediaJsBridge {
         @JavascriptInterface
+        fun onMediaDetected(payloadJson: String) {
+            try {
+                val obj = JSONObject(payloadJson)
+                val url = obj.optString("url", "").trim()
+                if (url.isEmpty() || MediaUrlResolver.isAdUrl(url)) return
+
+                val mimeType = obj.optString("mimeType", "")
+                val durationSec = obj.optInt("durationSec", -1)
+                val title = obj.optString("title", "")
+                val pageUrl = obj.optString("pageUrl", "")
+
+                val mediaType = MediaUrlResolver.detectMediaType(url, mimeType) ?: MediaType.MP4
+                val cookie = CookieManager.getInstance().getCookie(url)
+                val headers = mutableMapOf<String, String>()
+                if (pageUrl.isNotBlank()) headers["Referer"] = pageUrl
+                if (currentUserAgent.isNotBlank()) headers["User-Agent"] = currentUserAgent
+
+                DownloadStateHolder.addDetectedMedia(
+                    DetectedMedia(
+                        url = url,
+                        type = mediaType,
+                        titleHint = title.ifBlank { currentPageTitle },
+                        headers = headers,
+                        cookie = cookie,
+                        mimeType = mimeType,
+                        durationSec = durationSec
+                    )
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        @JavascriptInterface
         fun onMediaFound(url: String, title: String, pageUrl: String) {
-            val cleanPath = url.substringBefore("?").lowercase()
-            val mediaType = detectMediaTypeFromPath(cleanPath) ?: MediaType.MP4
+            if (url.isBlank() || MediaUrlResolver.isAdUrl(url)) return
+            val mediaType = MediaUrlResolver.detectMediaType(url) ?: MediaType.MP4
             val cookie = CookieManager.getInstance().getCookie(url)
             val headers = mutableMapOf<String, String>()
             if (pageUrl.isNotBlank()) headers["Referer"] = pageUrl
@@ -403,7 +432,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleSharedIntent(intent: Intent?): Boolean {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return false
-            val urlRegex = Regex("https?://\\S+")
+            val urlRegex = Regex("https?://\S+")
             val url = urlRegex.find(sharedText)?.value ?: sharedText
             bottomNav.selectedItemId = R.id.nav_browser
             loadUserInput(url)
@@ -678,7 +707,14 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: VH, position: Int) {
             val item = items[position]
             holder.tvTitle.text = item.titleHint
-            holder.tvMeta.text = item.type.label
+            val durationText = if (item.durationSec > 0) {
+                val mins = item.durationSec / 60
+                val secs = item.durationSec % 60
+                String.format(Locale.US, " ・ %d:%02d", mins, secs)
+            } else {
+                ""
+            }
+            holder.tvMeta.text = item.type.label + durationText
             holder.tvUrl.text = item.url
             holder.btnVideo.setOnClickListener { onSelect(item, OutputFormat.ORIGINAL) }
             holder.btnM4a.setOnClickListener { onSelect(item, OutputFormat.M4A_AUDIO) }
@@ -756,7 +792,7 @@ class MainActivity : AppCompatActivity() {
                 holder.tvInfo.text = "フォルダ ($count 件)"
             } else {
                 val ext = file.extension.lowercase()
-                val isAudio = ext in setOf("m4a", "mp3", "ogg", "wav")
+                val isAudio = ext in setOf("m4a", "mp3", "ogg", "wav", "aac")
                 holder.ivIcon.setImageResource(if (isAudio) R.drawable.ic_file_audio else R.drawable.ic_file_video)
                 holder.tvInfo.text = "${ext.uppercase()} ・ ${FileManagerHelper.formatSize(file.length())}"
             }

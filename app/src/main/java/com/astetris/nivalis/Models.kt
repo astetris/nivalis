@@ -32,7 +32,9 @@ data class DetectedMedia(
     val type: MediaType,
     val titleHint: String,
     val headers: Map<String, String>,
-    val cookie: String?
+    val cookie: String?,
+    val mimeType: String = "",
+    val durationSec: Int = -1
 )
 
 data class DownloadTask(
@@ -60,7 +62,18 @@ object DownloadStateHolder {
 
     fun addDetectedMedia(item: DetectedMedia) {
         _detectedMedia.update { current ->
-            if (current.any { it.url == item.url }) current else listOf(item) + current
+            val existingIdx = current.indexOfFirst { it.url == item.url }
+            if (existingIdx >= 0) {
+                val old = current[existingIdx]
+                val merged = old.copy(
+                    mimeType = old.mimeType.ifBlank { item.mimeType },
+                    durationSec = if (old.durationSec > 0) old.durationSec else item.durationSec,
+                    titleHint = if (old.titleHint == "nivalis_media" && item.titleHint.isNotBlank()) item.titleHint else old.titleHint
+                )
+                current.toMutableList().apply { this[existingIdx] = merged }
+            } else {
+                listOf(item) + current
+            }
         }
     }
 

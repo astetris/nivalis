@@ -17,7 +17,7 @@ object HlsHelper {
     ): List<String> {
         if (depth > 2) throw IllegalStateException("HLSプレイリストの階層が深すぎます")
 
-        val body = fetchText(playlistUrl, headers, cookie, client)
+        val body = fetchTextWithRetry(playlistUrl, headers, cookie, client)
         val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
 
         // DRM / 暗号化ストリームは非対応として除外
@@ -36,7 +36,7 @@ object HlsHelper {
             while (i < lines.size) {
                 val line = lines[i]
                 if (line.startsWith("#EXT-X-STREAM-INF")) {
-                    val bwRegex = Regex("BANDWIDTH=(\\d+)")
+                    val bwRegex = Regex("BANDWIDTH=(\d+)")
                     val bw = bwRegex.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                     var j = i + 1
                     while (j < lines.size && lines[j].startsWith("#")) j++
@@ -63,6 +63,27 @@ object HlsHelper {
             throw IllegalStateException("HLSセグメントが見つかりませんでした")
         }
         return segments
+    }
+
+    private fun fetchTextWithRetry(
+        url: String,
+        headers: Map<String, String>,
+        cookie: String?,
+        client: OkHttpClient,
+        maxRetries: Int = 2
+    ): String {
+        var lastError: Exception? = null
+        repeat(maxRetries + 1) { attempt ->
+            try {
+                return fetchText(url, headers, cookie, client)
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < maxRetries) {
+                    Thread.sleep(700L * (attempt + 1))
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("HLS取得に失敗しました")
     }
 
     private fun fetchText(

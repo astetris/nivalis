@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -62,6 +63,7 @@ class DownloadService : Service() {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     override fun onCreate() {
@@ -101,31 +103,48 @@ class DownloadService : Service() {
             var tempFile: File? = null
             try {
                 DownloadStateHolder.updateTask(task.id) {
-                    it.copy(status = DownloadStatus.DOWNLOADING, progress = 0, message = "接続中...")
+                    it.copy(status = DownloadStatus.DOWNLOADING, progress = 0, message = "URL解析・接続中...")
                 }
 
-                val safeBaseName = FileManagerHelper.sanitizeFileName(task.fileName)
-                val sourceExt = detectSourceExtension(task.media)
-                val needExtractM4a = task.outputFormat == OutputFormat.M4A_AUDIO && sourceExt != "m4a"
+                // 3xxリダイレクト解決とMIME取得
+                val resolved = MediaUrlResolver.resolveWithRetry(
+                    startUrl = task.media.url,
+                    headers = task.media.headers,
+                    cookie = task.media.cookie
+                )
+                val effectiveUrl = resolved?.finalUrl ?: task.media.url
+                val effectiveMime = resolved?.contentType?.ifBlank { task.media.mimeType } ?: task.media.mimeType
+                val effectiveType = MediaUrlResolver.detectMediaType(effectiveUrl, effectiveMime) ?: task.media.type
+                val resolvedTask = task.copy(
+                    media = task.media.copy(
+                        url = effectiveUrl,
+                        type = effectiveType,
+                        mimeType = effectiveMime
+                    )
+                )
+
+                val safeBaseName = FileManagerHelper.sanitizeFileName(resolvedTask.fileName)
+                val sourceExt = MediaUrlResolver.inferExtension(effectiveUrl, effectiveMime, effectiveType)
+                val needExtractM4a = resolvedTask.outputFormat == OutputFormat.M4A_AUDIO && sourceExt != "m4a"
 
                 val downloadDest = if (needExtractM4a) {
-                    File(cacheDir, "tmp_${task.id}.$sourceExt").also { tempFile = it }
+                    File(cacheDir, "tmp_${resolvedTask.id}.$sourceExt").also { tempFile = it }
                 } else {
-                    FileManagerHelper.uniqueFile(task.targetDir, safeBaseName, sourceExt)
+                    FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, sourceExt)
                 }
 
-                if (task.media.type == MediaType.HLS_M3U8) {
-                    downloadHls(task, downloadDest)
+                if (resolvedTask.media.type == MediaType.HLS_M3U8) {
+                    downloadHls(resolvedTask, downloadDest)
                 } else {
-                    downloadDirect(task, downloadDest)
+                    downloadDirectWithRetry(resolvedTask, downloadDest)
                 }
 
                 val finalFile = if (needExtractM4a) {
-                    DownloadStateHolder.updateTask(task.id) {
+                    DownloadStateHolder.updateTask(resolvedTask.id) {
                         it.copy(status = DownloadStatus.CONVERTING, progress = 100, message = "M4A音声を抽出中...")
                     }
-                    updateNotification("M4A変換中: ${task.fileName}", 100, true)
-                    val m4aOut = FileManagerHelper.uniqueFile(task.targetDir, safeBaseName, "m4a")
+                    updateNotification("M4A変換中: ${resolvedTask.fileName}", 100, true)
+                    val m4aOut = FileManagerHelper.uniqueFile(resolvedTask.targetDir, safeBaseName, "m4a")
                     val ok = MediaExtractorHelper.extractM4aAudio(downloadDest, m4aOut)
                     if (!ok) {
                         throw IllegalStateException("音声抽出に失敗しました（非対応コーデックの可能性があります）")
@@ -135,7 +154,7 @@ class DownloadService : Service() {
                     downloadDest
                 }
 
-                DownloadStateHolder.updateTask(task.id) {
+                DownloadStateHolder.updateTask(resolvedTask.id) {
                     it.copy(
                         status = DownloadStatus.COMPLETED,
                         progress = 100,
@@ -161,6 +180,29 @@ class DownloadService : Service() {
             }
         }
         activeJobs[task.id] = job
+    }
+
+    private suspend fun downloadDirectWithRetry(task: DownloadTask, dest: File, maxRetries: Int = 2) {
+        var lastError: Exception? = null
+        for (attempt in 0..maxRetries) {
+            if (!serviceScope.isActive) throw CancellationException()
+            try {
+                downloadDirect(task, dest)
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (dest.exists()) dest.delete()
+                if (attempt < maxRetries) {
+                    DownloadStateHolder.updateTask(task.id) {
+                        it.copy(message = "再試行中 (${attempt + 1}/${maxRetries})...")
+                    }
+                    delay(1000L * (attempt + 1))
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("ダウンロードに失敗しました")
     }
 
     private suspend fun downloadDirect(task: DownloadTask, dest: File) {
@@ -225,22 +267,8 @@ class DownloadService : Service() {
         FileOutputStream(dest).use { output ->
             segments.forEachIndexed { index, segUrl ->
                 if (!serviceScope.isActive) throw CancellationException()
-                val reqBuilder = Request.Builder().url(segUrl)
-                task.media.headers.forEach { (k, v) ->
-                    if (!k.equals("Range", ignoreCase = true)) {
-                        reqBuilder.header(k, v)
-                    }
-                }
-                if (!task.media.cookie.isNullOrBlank()) {
-                    reqBuilder.header("Cookie", task.media.cookie)
-                }
-
-                client.newCall(reqBuilder.build()).execute().use { res ->
-                    if (!res.isSuccessful) throw IllegalStateException("セグメント取得失敗 (${index + 1}/${segments.size})")
-                    res.body?.byteStream()?.use { input ->
-                        input.copyTo(output)
-                    }
-                }
+                val bytes = fetchSegmentWithRetry(segUrl, task.media.headers, task.media.cookie)
+                output.write(bytes)
 
                 val percent = (((index + 1) * 100) / segments.size).coerceIn(0, 100)
                 val msg = "HLS取得中: ${index + 1}/${segments.size} ($percent%)"
@@ -252,17 +280,39 @@ class DownloadService : Service() {
         }
     }
 
-    private fun detectSourceExtension(media: DetectedMedia): String {
-        val path = media.url.substringBefore("?").lowercase()
-        return when {
-            media.type == MediaType.HLS_M3U8 -> "ts"
-            path.endsWith(".webm") -> "webm"
-            path.endsWith(".m4a") -> "m4a"
-            path.endsWith(".mp3") -> "mp3"
-            path.endsWith(".ogg") -> "ogg"
-            path.endsWith(".wav") -> "wav"
-            else -> "mp4"
+    private suspend fun fetchSegmentWithRetry(
+        segUrl: String,
+        headers: Map<String, String>,
+        cookie: String?,
+        maxRetries: Int = 2
+    ): ByteArray {
+        var lastError: Exception? = null
+        for (attempt in 0..maxRetries) {
+            if (!serviceScope.isActive) throw CancellationException()
+            try {
+                val reqBuilder = Request.Builder().url(segUrl)
+                headers.forEach { (k, v) ->
+                    if (!k.equals("Range", ignoreCase = true)) {
+                        reqBuilder.header(k, v)
+                    }
+                }
+                if (!cookie.isNullOrBlank()) {
+                    reqBuilder.header("Cookie", cookie)
+                }
+                client.newCall(reqBuilder.build()).execute().use { res ->
+                    if (!res.isSuccessful) throw IllegalStateException("HTTP ${res.code}")
+                    return res.body?.bytes() ?: ByteArray(0)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < maxRetries) {
+                    delay(600L * (attempt + 1))
+                }
+            }
         }
+        throw lastError ?: IllegalStateException("HLSセグメント取得に失敗しました")
     }
 
     private fun promoteToForeground(text: String, progress: Int, indeterminate: Boolean) {
